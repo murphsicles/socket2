@@ -1,0 +1,263 @@
+// @net/socket2 — Raw socket configuration API for Zeta
+//
+// Provides low-level socket creation, binding, connecting, listening, and
+// accepting. Maps to the Zeta runtime's network abstraction layer.
+
+const std = @import("std");
+
+// ── Domain (address family) ─────────────────────────────────────────────────
+
+/// Address family / protocol domain for socket creation.
+pub const Domain = enum(u32) {
+    /// IPv4 (AF_INET)
+    ipv4 = 2,
+    /// IPv6 (AF_INET6)
+    ipv6 = 30,
+    /// Unix domain socket (AF_UNIX)
+    unix = 1,
+
+    /// Return the raw OS value for this domain.
+    pub fn raw(self: Domain) u32 {
+        return @intFromEnum(self);
+    }
+};
+
+// ── Type (socket type) ──────────────────────────────────────────────────────
+
+/// Communication semantics for the socket.
+pub const Type = enum(u32) {
+    /// Reliable, ordered, connection-oriented byte stream (SOCK_STREAM).
+    stream = 1,
+    /// Best-effort, connectionless datagrams (SOCK_DGRAM).
+    datagram = 2,
+    /// Raw network protocol access (SOCK_RAW).
+    raw = 3,
+    /// Sequenced, reliable, connection-oriented datagrams (SOCK_SEQPACKET).
+    seqpacket = 5,
+
+    /// Return the raw OS value for this type.
+    pub fn raw(self: Type) u32 {
+        return @intFromEnum(self);
+    }
+};
+
+// ── Protocol ────────────────────────────────────────────────────────────────
+
+/// IP protocol number. Pass `None` for most use-cases (the kernel infers from
+/// Domain + Type).
+pub const Protocol = union(enum) {
+    /// Let the kernel infer the protocol from domain/type.
+    None,
+    /// Explicit protocol number (e.g. IPPROTO_TCP = 6, IPPROTO_UDP = 17).
+    Raw: u32,
+
+    /// Return the raw OS protocol number; 0 means "infer".
+    pub fn raw(self: Protocol) u32 {
+        return switch (self) {
+            .None => 0,
+            .Raw => |v| v,
+        };
+    }
+};
+
+// ── SockAddr ────────────────────────────────────────────────────────────────
+
+/// A socket address, either IPv4 or IPv6.
+pub const SockAddr = union(enum) {
+    ipv4: struct {
+        address: [4]u8,
+        port: u16,
+    },
+    ipv6: struct {
+        address: [16]u8,
+        port: u16,
+        flow_info: u32,
+        scope_id: u32,
+    },
+
+    /// Create an IPv4 address from a 32-bit integer (network byte order).
+    pub fn fromIpv4(ip: u32, port: u16) SockAddr {
+        return .{ .ipv4 = .{
+            .address = .{
+                @truncate((ip >> 24) & 0xFF),
+                @truncate((ip >> 16) & 0xFF),
+                @truncate((ip >> 8) & 0xFF),
+                @truncate(ip & 0xFF),
+            },
+            .port = port,
+        } };
+    }
+
+    /// Create an IPv4 loopback address.
+    pub fn loopbackIpv4(port: u16) SockAddr {
+        return fromIpv4(0x7F000001, port); // 127.0.0.1
+    }
+
+    /// Create an IPv6 loopback address.
+    pub fn loopbackIpv6(port: u16) SockAddr {
+        var addr: [16]u8 = [_]u8{0} ** 16;
+        addr[15] = 1; // ::1
+        return .{ .ipv6 = .{
+            .address = addr,
+            .port = port,
+            .flow_info = 0,
+            .scope_id = 0,
+        } };
+    }
+};
+
+// ── Socket ──────────────────────────────────────────────────────────────────
+
+/// Error type for socket operations.
+pub const SocketError = error{
+    PermissionDenied,
+    AddressInUse,
+    AddressNotAvailable,
+    ConnectionRefused,
+    ConnectionReset,
+    HostUnreachable,
+    NetworkDown,
+    NetworkUnreachable,
+    TimedOut,
+    InvalidInput,
+    WouldBlock,
+    NotConnected,
+    SystemFailed,
+};
+
+/// A raw socket descriptor wrapping the runtime's host socket abstraction.
+pub const Socket = struct {
+    fd: std.os.fd_t,
+
+    /// Create a new socket with the given domain, type, and protocol.
+    ///
+    /// ```
+    /// const sock = try Socket.new(.ipv4, .stream, .None);
+    /// defer sock.close();
+    /// ```
+    pub fn new(domain: Domain, kind: Type, protocol: Protocol) !Socket {
+        const fd = try std.sys.host_socket(
+            domain.raw(),
+            kind.raw(),
+            protocol.raw(),
+        );
+        return Socket{ .fd = fd };
+    }
+
+    /// Bind this socket to the given address.
+    ///
+    /// For server sockets, this assigns the local address/port.
+    pub fn bind(self: Socket, addr: SockAddr) !void {
+        switch (addr) {
+            .ipv4 => |v| try std.sys.host_bind(self.fd, 4, &v.address, v.port, 0, 0),
+            .ipv6 => |v| try std.sys.host_bind(self.fd, 6, &v.address, v.port, v.flow_info, v.scope_id),
+        }
+    }
+
+    /// Connect this socket to the given address.
+    ///
+    /// For client sockets, this initiates the connection to a remote peer.
+    pub fn connect(self: Socket, addr: SockAddr) !void {
+        switch (addr) {
+            .ipv4 => |v| try std.sys.host_connect(self.fd, 4, &v.address, v.port, 0, 0),
+            .ipv6 => |v| try std.sys.host_connect(self.fd, 6, &v.address, v.port, v.flow_info, v.scope_id),
+        }
+    }
+
+    /// Listen for incoming connections.
+    ///
+    /// `backlog` is the maximum length of the pending connections queue.
+    /// The system silently caps this at `SOMAXCONN`.
+    pub fn listen(self: Socket, backlog: u32) !void {
+        try std.sys.host_listen(self.fd, backlog);
+    }
+
+    /// Accept a new incoming connection.
+    ///
+    /// Returns a new `Socket` for the connected peer. Blocks until a
+    /// connection is available (unless the socket is set to non-blocking).
+    pub fn accept(self: Socket) !Socket {
+        const client_fd = try std.sys.host_accept(self.fd);
+        return Socket{ .fd = client_fd };
+    }
+
+    /// Close the socket, releasing the underlying OS file descriptor.
+    pub fn close(self: Socket) void {
+        std.sys.host_close(self.fd);
+    }
+
+    /// Send data on a connected socket.
+    pub fn send(self: Socket, buf: []const u8) !usize {
+        return try std.sys.host_send(self.fd, buf.ptr, buf.len, 0);
+    }
+
+    /// Receive data on a connected socket.
+    pub fn recv(self: Socket, buf: []u8) !usize {
+        return try std.sys.host_recv(self.fd, buf.ptr, buf.len, 0);
+    }
+
+    /// Send data to a specific address (for unconnected / datagram sockets).
+    pub fn sendTo(self: Socket, buf: []const u8, addr: SockAddr) !usize {
+        switch (addr) {
+            .ipv4 => |v| return try std.sys.host_sendto(self.fd, buf.ptr, buf.len, 0, 4, &v.address, v.port),
+            .ipv6 => |v| return try std.sys.host_sendto(self.fd, buf.ptr, buf.len, 0, 6, &v.address, v.port, v.flow_info, v.scope_id),
+        }
+    }
+
+    /// Receive data and sender address (for unconnected / datagram sockets).
+    pub fn recvFrom(self: Socket, buf: []u8) !struct { usize, SockAddr } {
+        var addr_buf: [28]u8 = undefined;
+        var port: u16 = undefined;
+        const family = try std.sys.host_recvfrom(self.fd, buf.ptr, buf.len, 0, &addr_buf, &port);
+        const addr: SockAddr = if (family == 4) blk: {
+            var ip: [4]u8 = undefined;
+            @memcpy(&ip, addr_buf[0..4]);
+            break :blk .{ .ipv4 = .{ .address = ip, .port = port } };
+        } else blk: {
+            var ip: [16]u8 = undefined;
+            @memcpy(&ip, addr_buf[0..16]);
+            break :blk .{ .ipv6 = .{ .address = ip, .port = port, .flow_info = 0, .scope_id = 0 } };
+        };
+        return .{ buf.len, addr };
+    }
+
+    /// Enable / disable blocking mode.
+    pub fn setBlocking(self: Socket, blocking: bool) !void {
+        try std.sys.host_set_nonblocking(self.fd, !blocking);
+    }
+
+    /// Set the `SO_REUSEADDR` option.
+    pub fn setReuseAddress(self: Socket, reuse: bool) !void {
+        try std.sys.host_set_sockopt(self.fd, 1, if (reuse) @as(u32, 1) else 0);
+    }
+
+    /// Return the local address of this socket.
+    pub fn localAddress(self: Socket) !SockAddr {
+        var addr_buf: [28]u8 = undefined;
+        var port: u16 = undefined;
+        const family = try std.sys.host_getsockname(self.fd, &addr_buf, &port);
+        return addrFromFamily(family, addr_buf, port);
+    }
+
+    /// Return the remote (peer) address of this connected socket.
+    pub fn peerAddress(self: Socket) !SockAddr {
+        var addr_buf: [28]u8 = undefined;
+        var port: u16 = undefined;
+        const family = try std.sys.host_getpeername(self.fd, &addr_buf, &port);
+        return addrFromFamily(family, addr_buf, port);
+    }
+};
+
+// ── Internal helpers ────────────────────────────────────────────────────────
+
+fn addrFromFamily(family: u32, addr_buf: [28]u8, port: u16) SockAddr {
+    if (family == 4) {
+        var ip: [4]u8 = undefined;
+        @memcpy(&ip, addr_buf[0..4]);
+        return .{ .ipv4 = .{ .address = ip, .port = port } };
+    } else {
+        var ip: [16]u8 = undefined;
+        @memcpy(&ip, addr_buf[0..16]);
+        return .{ .ipv6 = .{ .address = ip, .port = port, .flow_info = 0, .scope_id = 0 } };
+    }
+}

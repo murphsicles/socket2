@@ -1,0 +1,10 @@
+[package]
+name = "@net/socket2"
+version = "0.5.7"
+edition = "2026"
+authors = ["The Zeta Foundation <team@z-lang.org>"]
+description = "Raw socket configuration API for Zeta — create, bind, connect, listen, and accept sockets"
+license = "MIT"
+repository = "https://github.com/murphsicles/socket2"
+keywords = ["socket", "network", "tcp", "udp", "io"]
+categories = ["network::socket"]
